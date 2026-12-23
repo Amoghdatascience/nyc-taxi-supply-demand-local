@@ -4,12 +4,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Goal
 
-Identify underserved NYC taxi zones and estimate revenue loss from supply-demand gaps using H3 spatial indexing. Analyzes NYC TLC Yellow Taxi data (Jan–Jun 2023).
+Identify underserved NYC taxi zones and estimate revenue loss from supply-demand gaps using H3 spatial indexing. Analyzes NYC TLC Yellow Taxi data (full year, Jan–Dec 2023).
 
 **Business questions:**
 1. Which H3 zones are consistently high-demand but low-supply during peak hours?
 2. What is the estimated revenue loss from supply-demand gaps?
-3. What predictable temporal patterns (hour/day) exist?
+3. What predictable temporal patterns (hour/day, and month-to-month seasonality) exist?
 
 ## Stack
 
@@ -25,7 +25,7 @@ Identify underserved NYC taxi zones and estimate revenue loss from supply-demand
 
 ## Architecture Decisions (Locked — Do Not Reopen)
 
-- **Data source:** Direct Parquet download from TLC CloudFront (`https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-0{1-6}.parquet`). Yellow Taxi only, Jan–Jun 2023. Scope is fixed.
+- **Data source:** Direct Parquet download from TLC CloudFront (`https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-{01..12}.parquet`). Yellow Taxi only, Jan–Dec 2023 (expanded from Jan–Jun in D-003a for seasonality). Scope is fixed.
 - **Spatial unit:** H3 resolution 8 (~460m hexagons). Fixed.
 - **Dual DB strategy:** BigQuery for analytical workloads; Supabase/PostGIS for spatial queries (PostGIS is a target skill for the project author).
 - **GCP region:** `asia-southeast1` (Singapore). Fixed.

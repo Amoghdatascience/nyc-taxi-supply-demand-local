@@ -103,16 +103,18 @@ The cluster exists only for the length of a run (~$0.20/hr). Terraform does not 
 ```
 source: geoops_raw.yellow_trips_h3_enriched
   └─ stg_yellow_trips                         (view)
-       ├─ int_demand_by_h3_hour               (table)  pickups  = demand
-       └─ int_supply_by_h3_hour               (table)  dropoffs = supply
-            └─ int_supply_demand_gap          (table)
-                 ├─ mart_temporal_patterns    (table)  hour × day-of-week
-                 └─ mart_gap_zones            (table)  zone-level rates (D-055)
-                      └─ mart_gap_zones_named (table)  + seed location_h3_zone_lookup
-                           └─ mart_revenue_loss (table)
+       ├─ int_demand_by_h3_hour               (table)  pickups  = demand (+ fare totals)
+       ├─ int_supply_by_h3_hour               (table)  dropoffs = supply
+       │    └─ int_supply_demand_gap          (table)
+       │         ├─ mart_temporal_patterns    (table)  hour × day-of-week (D-061)
+       │         └─ mart_gap_zones            (table)  zone-level rates (D-055)
+       │              └─ mart_gap_zones_named (table)  + seed location_h3_zone_lookup
+       │                   └─ mart_revenue_loss (table) per-cell fare (D-061)
+       └─ int_supply_demand_by_h3_month       (table)  cell × month
+            └─ mart_monthly_patterns          (table)  seasonality (D-061)
 ```
 
-Guardrail tests (`tests/`, `_marts.yaml`): `unmet_demand_rate ∈ [0,1]`, `supply_demand_ratio ≥ 0`, `zone_status ∈ {UNDERSUPPLIED, BALANCED, OVERSUPPLIED}`. Rates are computed as a ratio of totals, never an average of ratios (D-055).
+Guardrail tests (`tests/`, `_marts.yaml`): `unmet_demand_rate ∈ [0,1]`, `supply_demand_ratio ≥ 0`, `zone_status ∈ {UNDERSUPPLIED, BALANCED, OVERSUPPLIED}`; temporal rates must equal the ratio of their own totals; one row per weekday × hour and per month; revenue loss only on undersupplied zones. Rates are computed as a ratio of totals, never an average of ratios (D-055).
 
 ### 3.4 Spatial layer (Supabase PostGIS)
 
@@ -120,6 +122,8 @@ Guardrail tests (`tests/`, `_marts.yaml`): `unmet_demand_rate ∈ [0,1]`, `suppl
 |---|---|---|
 | `revenue_loss_by_zone` | 185 | Export of `mart_revenue_loss` + H3 cell geometry |
 | `osm_streets` | 72,005 | Loaded from GCS by `scripts/osm_road_density.py`, GIST index on `geom` |
+| `temporal_patterns` | 168 | `mart_temporal_patterns`, via `scripts/export_patterns_to_supabase.py` |
+| `monthly_patterns` | 12 | `mart_monthly_patterns`, via `scripts/export_patterns_to_supabase.py` |
 
 `osm_road_density.py` adds `road_segment_count` to `revenue_loss_by_zone` via `ST_Intersects` (D-057). Without the GIST index this step takes 10+ minutes instead of ~90s.
 

@@ -13,6 +13,9 @@ select
     hour_of_day,
     count(*)                    as demand_trips,
     round(avg(fare_amount), 2)  as avg_fare,
+    -- Unrounded fare total, so zone averages can be rebuilt exactly as
+    -- total fare / total trips (mart_revenue_loss) instead of averaging avgs.
+    sum(fare_amount)            as total_fare,
     round(avg(trip_distance), 2) as avg_distance
 from trips
 group by 1, 2, 3

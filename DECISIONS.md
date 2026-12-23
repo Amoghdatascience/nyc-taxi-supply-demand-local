@@ -670,3 +670,22 @@ regardless of physical access. Dispatch/positioning is the root cause.
 **Verified:** 2026-10-13 — bootstrap created the state bucket; `apply` = 3 imported, 1 changed (lifecycle scoped), 0 destroyed; follow-up `plan` = No changes.
 
 **Lesson:** A lifecycle rule is a data-deletion policy. Scope it to the prefix that is meant to expire. A bucket-wide rule silently deleted the one hand-made artifact the pipeline could not re-download.
+
+---
+
+## D-061 | Temporal Rates from Totals, Monthly Seasonality, Per-Cell Fare
+**Date:** 2026-12-22
+**Status:** PROPOSED — pending a `dbt build` against BigQuery
+**Context:**
+- `mart_temporal_patterns` averaged bucket ratios (`avg(bucket_supply_demand_ratio)`), the exact pattern D-055 rules out. The mart was also never shown anywhere, although the README pointed to a time-of-day heatmap.
+- D-003a widened scope to 12 months for seasonality, but no model kept the month.
+- `mart_revenue_loss` priced every unmet trip at a flat $18.50 and called it a lower bound, while the README calls the figure an upper bound.
+
+**Decision:**
+1. **Temporal rates from totals.** `supply_demand_ratio = Σsupply / Σdemand`. City-wide that stays near 1 (every trip is one pickup and one dropoff), so the plotted gap measure is `unmet_demand_rate = Σ max(0, demand − supply) per cell / Σdemand`: shortfalls are summed per cell before dividing, so oversupply elsewhere cannot cancel them. A singular test fails if either rate drifts from its own totals.
+2. **Month dimension.** `stg_yellow_trips` keeps pickup/dropoff year and month. `int_supply_demand_by_h3_month` dates demand by pickup month and supply by dropoff month, limited to `var('analysis_year')`; `mart_monthly_patterns` rolls it up to 12 rows.
+3. **Per-cell fare.** Revenue loss uses each cell's own average `fare_amount` (total fare ÷ pickups), falling back to $18.50. `var('revenue_fare_source') = flat` reproduces the published figures. The estimate is labelled an upper bound everywhere.
+4. **Serving.** `scripts/export_patterns_to_supabase.py` copies both temporal marts to Supabase; the dashboard shows a weekday × hour heatmap and a monthly chart, and a setup note while the tables are missing.
+
+**Known limit:** `day_of_week`/`hour_of_day` come from the pickup timestamp (Flow 4), so hourly supply is dated by when the trip started, not when the taxi became free. Monthly supply uses the dropoff timestamp.
+

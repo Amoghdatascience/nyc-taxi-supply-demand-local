@@ -29,7 +29,7 @@ This project frames every H3 cell in NYC on a supply–demand axis and turns the
 
 1. **Which zones are consistently high-demand but low-supply?** → 13 undersupplied zones, isolated from 159 oversupplied ones.
 2. **What is the estimated revenue loss from the gap?** → ~$81.6M/year (upper bound — see Limitations).
-3. **What predictable temporal patterns exist by hour/day?** → *Extended analysis — see the time-of-day heatmap.*
+3. **What predictable temporal patterns exist by hour/day and by month?** → weekday × hour heatmap and monthly seasonality chart on the dashboard (`mart_temporal_patterns`, `mart_monthly_patterns`).
 
 ---
 
@@ -88,6 +88,12 @@ https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-{01..12}.pa
 
 **Classification.** A ±10% band: supply/demand ratio 0.9–1.1 = balanced, below = undersupplied, above = oversupplied. Revenue loss is attributed to **undersupplied zones only**.
 
+**Revenue pricing.** Revenue loss = estimated unmet trips × the cell's own 2023 average `fare_amount` (total fare ÷ total pickups), falling back to a flat $18.50 where a cell has no fare data. Airport cells average far above the city mean, so a single flat fare understated them. The original flat-fare method is kept behind a dbt var: `dbt build --vars '{revenue_fare_source: flat}'`.
+
+> The headline figures in this README ($81.6M, JFK $26.3M, …) were computed with the flat $18.50 fare. Rebuild with the default `cell_avg` pricing and re-export `revenue_loss_by_zone` to refresh them.
+
+**Temporal patterns.** `mart_temporal_patterns` (weekday × hour) and `mart_monthly_patterns` (month) follow the same rule as D-055: totals first, divide once. Their unmet demand rate sums each cell's shortfall, `max(0, pickups − dropoffs)`, before dividing by total pickups, so oversupply in one zone never cancels undersupply in another. Months date demand by pickup and supply by dropoff.
+
 ---
 
 ## Key Findings
@@ -110,7 +116,7 @@ https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-{01..12}.pa
 
 A portfolio that hides its caveats is less trustworthy, not more. The known boundaries of this analysis:
 
-1. **Revenue loss is an estimated upper bound**, not observed lost revenue. It applies an aggregate fare ratio to unmet demand; real captured revenue would be lower due to elasticity and substitution.
+1. **Revenue loss is an estimated upper bound**, not observed lost revenue. It prices every estimated unmet trip at the cell's average fare; real captured revenue would be lower due to elasticity and substitution. `fare_amount` excludes tips, tolls and surcharges, which pulls the other way but does not offset the trip-count assumption.
 2. **Supply/demand is a dropoff/pickup proxy** (see Methodology) — it approximates fleet position, not live driver state.
 3. **One year, one mode.** 2023 Yellow Taxi only — no green cabs, no FHV/rideshare, no seasonality across years.
 4. **Marble Hill anomaly:** labeled Manhattan administratively but spatially in the Bronx (Harlem Ship Canal, rerouted 1895). Both labels are correct in their own frame; $0 revenue impact. Surfaced by `ST_Within` validation — included to show the spatial check works.
@@ -151,8 +157,11 @@ pip install -r requirements.txt
 gcloud auth application-default login
 cd dbt/nyc_taxi_supply_demand && dbt debug && dbt build
 
-# 4. Launch dashboard
-cd ../.. && streamlit run streamlit/app.py
+# 4. Publish the temporal marts to Supabase (heatmap + seasonality charts)
+cd ../.. && python scripts/export_patterns_to_supabase.py
+
+# 5. Launch dashboard
+streamlit run streamlit/app.py
 ```
 
 ---

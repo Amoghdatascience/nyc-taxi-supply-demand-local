@@ -13,3 +13,46 @@ models:
         tests:
           - accepted_values:
               values: ['UNDERSUPPLIED', 'OVERSUPPLIED', 'BALANCED']
+
+  - name: mart_temporal_patterns
+    description: >
+      City-wide supply/demand by day_of_week × hour_of_day (168 rows).
+      Rates are computed from summed totals (D-055); unmet_demand_rate sums
+      cell-level shortfalls first so oversupply elsewhere cannot cancel them.
+    columns:
+      - name: day_of_week
+        description: "0=Monday through 6=Sunday"
+        tests: [not_null]
+      - name: hour_of_day
+        tests: [not_null]
+      - name: supply_demand_ratio
+        description: "Σsupply / Σdemand for the bucket. City-wide, stays near 1."
+        tests: [not_null]
+      - name: unmet_demand_rate
+        description: "Σ max(0, demand − supply) per cell / Σdemand. The gap measure."
+        tests: [not_null]
+
+  - name: mart_monthly_patterns
+    description: >
+      City-wide supply/demand by month of the analysis year (12 rows), for
+      seasonality. Demand dated by pickup month, supply by dropoff month.
+    columns:
+      - name: month
+        tests: [not_null, unique]
+      - name: unmet_demand_rate
+        tests: [not_null]
+      - name: avg_fare_usd
+        tests: [not_null]
+
+  - name: mart_revenue_loss
+    description: >
+      Upper-bound revenue loss for UNDERSUPPLIED zones: unmet trips × fare.
+      Fare is each cell's own average (var revenue_fare_source=cell_avg) or
+      the flat var flat_fare_usd ($18.50, revenue_fare_source=flat).
+    columns:
+      - name: h3_cell
+        tests: [not_null, unique]
+      - name: fare_used_usd
+        tests: [not_null]
+      - name: estimated_revenue_loss_usd
+        tests: [not_null]

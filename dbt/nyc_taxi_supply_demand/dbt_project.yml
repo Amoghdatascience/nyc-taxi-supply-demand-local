@@ -21,3 +21,14 @@ models:
       +materialized: table
     marts:
       +materialized: table
+
+vars:
+  # Revenue loss fare (mart_revenue_loss).
+  #   cell_avg: each cell's own 2023 average fare_amount (default)
+  #   flat:     flat_fare_usd for every cell (reproduces the original $18.50 figures)
+  revenue_fare_source: cell_avg
+  flat_fare_usd: 18.50
+  # Seasonality (int_supply_demand_by_h3_month, mart_monthly_patterns).
+  analysis_year: 2023
+  # Monthly equivalent of the 500 trips/year significance floor (500 / 12).
+  min_monthly_demand_trips: 42

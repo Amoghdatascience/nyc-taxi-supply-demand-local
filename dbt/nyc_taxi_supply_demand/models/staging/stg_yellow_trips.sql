@@ -14,6 +14,14 @@ cleaned as (
         day_of_week,      -- 0=Monday, 6=Sunday
         hour_of_day,      -- 0-23
 
+        -- Calendar month, for seasonality. Demand uses the pickup month and
+        -- supply the dropoff month, so each side is dated when it happened.
+        -- Year is kept because TLC files carry stray out-of-year timestamps.
+        extract(year  from tpep_pickup_datetime)    as pickup_year,
+        extract(month from tpep_pickup_datetime)    as pickup_month,
+        extract(year  from tpep_dropoff_datetime)   as dropoff_year,
+        extract(month from tpep_dropoff_datetime)   as dropoff_month,
+
         -- Location IDs
         PULocationID        as pu_location_id,
         DOLocationID        as do_location_id,

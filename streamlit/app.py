@@ -88,6 +88,23 @@ def load_transit():
     conn.close()
     return df
 
+@st.cache_data(ttl=300)
+def load_optional_table(table, order_by):
+    """
+    Read a dashboard table that may not be exported yet.
+
+    temporal_patterns and monthly_patterns come from the dbt marts via
+    scripts/export_patterns_to_supabase.py. Until that has run, return None
+    so the dashboard shows a note instead of crashing.
+    """
+    conn = psycopg2.connect(os.environ["SUPABASE_DB_URL"])
+    try:
+        return pd.read_sql(f"SELECT * FROM {table} ORDER BY {order_by}", conn)
+    except (psycopg2.Error, pd.errors.DatabaseError):
+        return None
+    finally:
+        conn.close()
+
 with st.spinner("Loading zone data..."):
     df = load_zones()
     
@@ -320,7 +337,7 @@ with map_col:
 
 with insight_col:
     st.markdown('<div class="section-title">Key Findings</div>', unsafe_allow_html=True)
-    st.markdown('<div class="finding-item high"><div class="finding-title">Fleet Misallocation</div><div class="finding-desc">159 zones oversupplied while 13 zones lose $81.6M/yr. Not a shortage — taxis are in the wrong place.</div><span class="finding-badge high">Critical</span></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="finding-item high"><div class="finding-title">Fleet Misallocation</div><div class="finding-desc">{len(oversupplied)} zones oversupplied while {len(undersupplied)} zones lose ${total_loss/1e6:.1f}M/yr. Not a shortage — taxis are in the wrong place.</div><span class="finding-badge high">Critical</span></div>', unsafe_allow_html=True)
     st.markdown(f'<div class="finding-item high"><div class="finding-title">JFK Airport Dominance</div><div class="finding-desc">JFK alone accounts for ${undersupplied.iloc[0]["estimated_revenue_loss_usd"]/1e6:.1f}M — {undersupplied.iloc[0]["estimated_revenue_loss_usd"]/total_loss*100:.0f}% of all revenue loss. Unmet rate: {undersupplied.iloc[0]["unmet_demand_rate"]:.0%}.</div><span class="finding-badge high">High Priority</span></div>', unsafe_allow_html=True)
     st.markdown('<div class="finding-item med"><div class="finding-title">Penn Station Catchment</div><div class="finding-desc">Garment District (within 800m of Penn Station) has $11.4M undersupply. Commuter exit zone.</div><span class="finding-badge med">Medium</span></div>', unsafe_allow_html=True)
     st.markdown(
@@ -355,13 +372,14 @@ This is a <b style="color:#f1f5f9;">fleet misallocation problem</b>, not a short
 <ul style="color:#cbd5e1; padding-left:20px; margin-bottom:16px;">
 <li style="margin-bottom:4px;"><b style="color:#f1f5f9;">2D Overview</b>: all {len(df)} zones colored by status (red/yellow/blue)</li>
 <li style="margin-bottom:4px;"><b style="color:#f1f5f9;">3D Revenue Loss</b>: only undersupplied zones, column height = revenue loss magnitude</li>
+<li style="margin-bottom:4px;"><b style="color:#f1f5f9;">When the Gap Opens</b>: weekday × hour heatmap and month-by-month seasonality, city-wide</li>
 </ul>
 
 <div style="font-size:16px; color:#f1f5f9; font-weight:600; margin-bottom:8px;">Metrics</div>
 <ul style="color:#cbd5e1; padding-left:20px;">
 <li style="margin-bottom:4px;"><b style="color:#f1f5f9;">Supply/Demand Ratio</b>: &lt;0.9 = undersupplied, 0.9–1.1 = balanced, &gt;1.1 = oversupplied</li>
 <li style="margin-bottom:4px;"><b style="color:#f1f5f9;">Unmet Demand Rate</b>: share of trips not served (0–1, undersupplied zones only)</li>
-<li style="margin-bottom:4px;"><b style="color:#f1f5f9;">Revenue Loss</b>: unmet trips × $18.50 avg fare (lower-bound estimate)</li>
+<li style="margin-bottom:4px;"><b style="color:#f1f5f9;">Revenue Loss</b>: unmet trips × average fare: each zone's own 2023 average where available, otherwise $18.50 (upper-bound estimate: assumes every unmet pickup was a lost fare)</li>
 </ul>
 
 </div>
@@ -385,6 +403,95 @@ if not transit_df.empty:
     st.dataframe(transit_df, width="stretch", hide_index=True)
 else:
     st.info("No undersupplied zones within 800m of transit hubs.")
+
+# Temporal Patterns — business question 3 (hour/day + seasonality)
+import plotly.graph_objects as go
+
+st.markdown('<div class="section-title" style="margin-top:16px;">⏰ When Does the Gap Open? — Time of Day &amp; Seasonality</div><div style="font-size:12px;color:#64748b;margin-bottom:12px;">Unmet demand rate = Σ cell-level shortfall (pickups − dropoffs, where positive) ÷ Σ pickups. Shortfalls are summed cell by cell, so oversupply in one zone never cancels undersupply in another (D-055: totals first, divide once).</div>', unsafe_allow_html=True)
+
+PLOT_LAYOUT = dict(
+    plot_bgcolor='#0f1117', paper_bgcolor='#0f1117',
+    font=dict(color='#94a3b8', size=11),
+    margin=dict(l=10, r=10, t=10, b=10),
+)
+DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+NOT_EXPORTED = ("`{table}` is not in Supabase yet. Run `dbt build`, then "
+                "`python scripts/export_patterns_to_supabase.py` to publish it.")
+
+temporal_df = load_optional_table("temporal_patterns", "day_of_week, hour_of_day")
+monthly_df = load_optional_table("monthly_patterns", "month")
+
+tp1, tp2 = st.columns([3, 2])
+
+with tp1:
+    if temporal_df is None or temporal_df.empty:
+        st.info(NOT_EXPORTED.format(table="temporal_patterns"))
+    else:
+        metric = st.radio(
+            "Heatmap metric",
+            ["Unmet demand rate", "Unmet trips", "Pickups (demand)"],
+            horizontal=True, label_visibility="collapsed",
+        )
+        column, fmt, scale = {
+            "Unmet demand rate": ("unmet_demand_rate", ".1%", "Reds"),
+            "Unmet trips":       ("unmet_trips", ",.0f", "Reds"),
+            "Pickups (demand)":  ("total_demand_trips", ",.0f", "Blues"),
+        }[metric]
+
+        grid = (temporal_df.pivot(index='day_of_week', columns='hour_of_day', values=column)
+                .reindex(index=range(7), columns=range(24)))
+        heat = go.Figure(go.Heatmap(
+            z=grid.values, x=[f"{h:02d}" for h in range(24)], y=DAY_LABELS,
+            colorscale=scale, hoverongaps=False,
+            hovertemplate="%{y} %{x}:00<br>" + metric + ": %{z:" + fmt + "}<extra></extra>",
+            colorbar=dict(tickformat=fmt, thickness=10),
+        ))
+        heat.update_layout(**PLOT_LAYOUT, height=320,
+                           xaxis=dict(title="Hour of day (pickup time)"),
+                           yaxis=dict(autorange="reversed"))
+        st.plotly_chart(heat, width="stretch")
+
+        peak = temporal_df.loc[temporal_df['unmet_demand_rate'].idxmax()]
+        low = temporal_df.loc[temporal_df['unmet_demand_rate'].idxmin()]
+        st.caption(
+            f"Worst hour: {DAY_LABELS[int(peak['day_of_week'])]} {int(peak['hour_of_day']):02d}:00, "
+            f"{peak['unmet_demand_rate']:.1%} of pickups unmet. "
+            f"Best: {DAY_LABELS[int(low['day_of_week'])]} {int(low['hour_of_day']):02d}:00, "
+            f"{low['unmet_demand_rate']:.1%}. Hours use the trip's pickup time for both sides."
+        )
+
+with tp2:
+    if monthly_df is None or monthly_df.empty:
+        st.info(NOT_EXPORTED.format(table="monthly_patterns"))
+    else:
+        months = [MONTH_LABELS[int(m) - 1] for m in monthly_df['month']]
+        season = go.Figure()
+        season.add_bar(x=months, y=monthly_df['total_demand_trips'], name="Pickups",
+                       marker_color='#1e3a5f',
+                       hovertemplate="%{x}: %{y:,.0f} pickups<extra></extra>")
+        season.add_scatter(x=months, y=monthly_df['unmet_demand_rate'], name="Unmet rate",
+                           yaxis="y2", mode="lines+markers",
+                           line=dict(color='#ef4444', width=2),
+                           hovertemplate="%{x}: %{y:.1%} unmet<extra></extra>")
+        season.update_layout(
+            **PLOT_LAYOUT, height=320,
+            legend=dict(orientation="h", y=1.08, x=0),
+            yaxis=dict(title="Pickups", gridcolor='#1e2433'),
+            yaxis2=dict(title="Unmet rate", overlaying="y", side="right",
+                        tickformat=".0%", showgrid=False, rangemode="tozero"),
+        )
+        st.plotly_chart(season, width="stretch")
+
+        worst_m = monthly_df.loc[monthly_df['unmet_demand_rate'].idxmax()]
+        busiest_m = monthly_df.loc[monthly_df['total_demand_trips'].idxmax()]
+        st.caption(
+            f"Highest unmet rate: {MONTH_LABELS[int(worst_m['month']) - 1]} "
+            f"({worst_m['unmet_demand_rate']:.1%}). Busiest month: "
+            f"{MONTH_LABELS[int(busiest_m['month']) - 1]} "
+            f"({busiest_m['total_demand_trips']:,.0f} pickups). "
+            "Demand dated by pickup month, supply by dropoff month."
+        )
 
 # Road Finding Analysis — full section
 st.markdown('<div class="section-title" style="margin-top:16px;">🛣️ OSM Road Density — Is Access the Bottleneck?</div>', unsafe_allow_html=True)
