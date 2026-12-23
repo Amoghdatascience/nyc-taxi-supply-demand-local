@@ -181,6 +181,23 @@ All are gitignored (`.env`, `*.json`, `*secret*`, `*creds*`, `terraform.tfvars`)
 
 ---
 
+## 5a. Local Mode (no Google Cloud)
+
+`scripts/local/` rebuilds the warehouse from the public TLC files on a laptop (D-062):
+
+| Production | Local twin |
+|---|---|
+| flow_01 → GCS raw | `download_tlc.py` → `local_data/tlc/` |
+| flow_04 Spark → `geoops_raw.yellow_trips_h3_enriched` (BigQuery) | `build_local_warehouse.py` → same table in `local_data/nyc_taxi.duckdb` |
+| dbt-bigquery | dbt-duckdb, `--profiles-dir local --target local` |
+| Supabase `revenue_loss_by_zone` + PostGIS | `streamlit/app.py` reads the DuckDB marts when `SUPABASE_DB_URL` is unset; H3 polygons from `h3-py` |
+
+The models are shared. Two BigQuery-only expressions go through dispatch macros in
+`macros/cross_db.sql` (`median_value`, `month_start`), whose default branch is the original
+BigQuery SQL. `safe_divide` and `countif` are DuckDB macros stored in the warehouse file.
+Verified 2026-12-22: 34,955,847 enriched rows, the same as production, and `dbt build`
+37/37 pass.
+
 ## 6. Known Gaps
 
 Stated up front rather than left for a reviewer to find:

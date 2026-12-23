@@ -1,0 +1,9 @@
+# Local mode (no Google Cloud): DuckDB warehouse + dbt-duckdb + dashboard.
+# Install on top of the dashboard deps:
+#   pip install -r streamlit/requirements.txt -r scripts/local/requirements.txt
+# Verified with Python 3.12 (2026-12-22).
+duckdb==2.0.1
+dbt-core==1.11.11
+dbt-duckdb==1.12.0
+h3==4.5.0          # cell polygons for the map (PostGIS geom in production)
+pyarrow==24.0.0

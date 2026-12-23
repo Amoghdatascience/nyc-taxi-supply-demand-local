@@ -50,7 +50,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 @st.cache_data(ttl=300)
-def load_zones():
+def load_zones_supabase():
     conn = psycopg2.connect(os.environ["SUPABASE_DB_URL"])
     df = pd.read_sql("""
         SELECT zone_name, borough, h3_cell, zone_status,
@@ -66,7 +66,7 @@ def load_zones():
     return df
 
 @st.cache_data(ttl=300)
-def load_transit():
+def load_transit_supabase():
     conn = psycopg2.connect(os.environ["SUPABASE_DB_URL"])
     df = pd.read_sql("""
         SELECT hub.name AS hub_name, r.zone_name, r.borough,
@@ -89,7 +89,7 @@ def load_transit():
     return df
 
 @st.cache_data(ttl=300)
-def load_optional_table(table, order_by):
+def load_optional_table_supabase(table, order_by):
     """
     Read a dashboard table that may not be exported yet.
 
@@ -105,6 +105,110 @@ def load_optional_table(table, order_by):
     finally:
         conn.close()
 
+# ── Data backend ──────────────────────────────────────────────────────────────
+# Production: Supabase/PostGIS (SUPABASE_DB_URL set). Local mode: the DuckDB
+# warehouse built by scripts/local/ from the public TLC files, no cloud needed.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LOCAL_DUCKDB = Path(os.environ.get(
+    "NYC_LOCAL_DUCKDB", REPO_ROOT / "local_data" / "nyc_taxi.duckdb")).expanduser()
+BACKEND = "supabase" if os.environ.get("SUPABASE_DB_URL") else "local"
+
+# Same hubs as the PostGIS query in load_transit_supabase.
+TRANSIT_HUBS = [
+    ("Penn Station", -73.9934, 40.7506), ("Grand Central", -73.9772, 40.7527),
+    ("Port Authority", -73.9903, 40.7571), ("Union Square", -73.9897, 40.7359),
+    ("JFK AirTrain Hub", -73.7789, 40.6413),
+]
+# dashboard table -> dbt mart, for local mode
+LOCAL_MARTS = {"temporal_patterns": "mart_temporal_patterns",
+               "monthly_patterns": "mart_monthly_patterns"}
+
+
+def local_query(sql):
+    import duckdb  # local mode only; not needed on Streamlit Cloud
+    con = duckdb.connect(str(LOCAL_DUCKDB), read_only=True)
+    try:
+        return con.execute(sql).df()
+    finally:
+        con.close()
+
+
+@st.cache_data(ttl=300)
+def load_zones_local():
+    import h3
+    df = local_query("""
+        SELECT zone_name, borough, h3_cell, zone_status,
+            total_demand_trips, total_supply_trips,
+            supply_demand_ratio, unmet_demand_rate, oversupply_ratio,
+            estimated_revenue_loss_usd, estimated_unmet_trips
+        FROM geoops_dbt_dev.mart_revenue_loss
+        ORDER BY estimated_revenue_loss_usd DESC
+    """)
+    # OSM road density (D-057) needs PostGIS; not available locally.
+    df["road_segment_count"] = float("nan")
+
+    def cell_geojson(cell):
+        ring = [[lng, lat] for lat, lng in h3.cell_to_boundary(cell)]
+        return json.dumps({"type": "Polygon", "coordinates": [ring + ring[:1]]})
+
+    df["geom_json"] = df["h3_cell"].map(cell_geojson)
+    return df
+
+
+@st.cache_data(ttl=300)
+def load_transit_local():
+    """Local twin of the PostGIS 800 m buffer query: cell centroid within 800 m of a hub."""
+    import h3
+    import numpy as np
+    zones = load_zones_local()
+    under = zones[zones["zone_status"] == "UNDERSUPPLIED"]
+    rows = []
+    for _, z in under.iterrows():
+        lat, lng = h3.cell_to_latlng(z["h3_cell"])
+        for hub, hub_lng, hub_lat in TRANSIT_HUBS:
+            # Haversine distance, metres.
+            p1, p2 = np.radians(lat), np.radians(hub_lat)
+            a = (np.sin((p2 - p1) / 2) ** 2
+                 + np.cos(p1) * np.cos(p2) * np.sin(np.radians(hub_lng - lng) / 2) ** 2)
+            meters = 2 * 6371008.8 * np.arcsin(np.sqrt(a))
+            if meters <= 800:
+                rows.append((hub, z["zone_name"], z["borough"],
+                             round(z["estimated_revenue_loss_usd"]), round(meters)))
+    df = pd.DataFrame(rows, columns=["hub_name", "zone_name", "borough",
+                                     "revenue_loss", "distance_meters"])
+    return df.sort_values("revenue_loss", ascending=False)
+
+
+@st.cache_data(ttl=300)
+def load_optional_table_local(table, order_by):
+    try:
+        return local_query(f"SELECT * FROM geoops_dbt_dev.{LOCAL_MARTS[table]} ORDER BY {order_by}")
+    except Exception:  # noqa: BLE001 - mart not built yet
+        return None
+
+
+def load_zones():
+    return load_zones_supabase() if BACKEND == "supabase" else load_zones_local()
+
+
+def load_transit():
+    return load_transit_supabase() if BACKEND == "supabase" else load_transit_local()
+
+
+def load_optional_table(table, order_by):
+    if BACKEND == "supabase":
+        return load_optional_table_supabase(table, order_by)
+    return load_optional_table_local(table, order_by)
+
+
+if BACKEND == "local" and not LOCAL_DUCKDB.exists():
+    st.error(
+        "No data source. Set `SUPABASE_DB_URL` in `.env` for the production database, "
+        f"or build the local warehouse (expected at `{LOCAL_DUCKDB}`):\n\n"
+        "```\nbash scripts/local/run_local.sh\n```"
+    )
+    st.stop()
+
 with st.spinner("Loading zone data..."):
     df = load_zones()
     
@@ -114,6 +218,17 @@ undersupplied = df[df['zone_status'] == 'UNDERSUPPLIED']
 balanced = df[df['zone_status'] == 'BALANCED']
 oversupplied = df[df['zone_status'] == 'OVERSUPPLIED']
 total_loss = undersupplied['estimated_revenue_loss_usd'].sum()
+
+def zone_loss(name):
+    """(revenue loss, unmet rate) of a named undersupplied zone, or (0, 0)."""
+    match = undersupplied[undersupplied['zone_name'] == name]
+    if match.empty:
+        return 0.0, 0.0
+    return float(match['estimated_revenue_loss_usd'].sum()), float(match['unmet_demand_rate'].iloc[0])
+
+jfk_loss, _ = zone_loss('JFK Airport')
+lga_loss, lga_unmet = zone_loss('LaGuardia Airport')
+garment_loss, _ = zone_loss('Garment District')
 
 # Header
 st.markdown("""
@@ -157,7 +272,7 @@ with k4:
 with k5:
     st.markdown(f'<div class="kpi-card"><div class="kpi-label">🔵 Oversupplied</div><div class="kpi-value">{len(oversupplied)}</div><div class="kpi-delta neutral">{len(oversupplied)/len(df)*100:.0f}% — fleet rebalance needed</div></div>', unsafe_allow_html=True)
 
-st.markdown('<div style="font-size:11px; color:#64748b; margin-top:8px; padding:6px 12px; background:#111827; border:1px solid #1e2433; border-radius:6px; display:inline-block;">📊 Data: NYC TLC Yellow Taxi Trip Records · Jan 1 – Dec 31, 2023 · 12 months · Source: NYC TLC Trip Record Data (CloudFront)</div>', unsafe_allow_html=True)
+st.markdown(f'<div style="font-size:11px; color:#64748b; margin-top:8px; padding:6px 12px; background:#111827; border:1px solid #1e2433; border-radius:6px; display:inline-block;">📊 Data: NYC TLC Yellow Taxi Trip Records · Jan 1 – Dec 31, 2023 · 12 months · Source: NYC TLC Trip Record Data (CloudFront){" · local DuckDB build" if BACKEND == "local" else ""}</div>', unsafe_allow_html=True)
 st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
 
 # Sidebar
@@ -190,7 +305,8 @@ if not borough_loss.empty:
             'background:#111827; border-left:2px solid #f59e0b; border-radius:4px; '
             'margin-top:4px; line-height:1.5;">'
             '<b style="color:#fbbf24;">Queens &gt; Manhattan?</b> Airport effect. '
-            'JFK ($26.3M) + LGA ($15.0M) = $41.3M of Queens total.'
+            f'JFK (${jfk_loss/1e6:.1f}M) + LGA (${lga_loss/1e6:.1f}M) = '
+            f'${(jfk_loss + lga_loss)/1e6:.1f}M of Queens total.'
             '</div>',
             unsafe_allow_html=True
         )
@@ -238,7 +354,7 @@ for _, row in filtered.iterrows():
         "revenue_loss": f"${float(row['estimated_revenue_loss_usd'] or 0):,.0f}",
         "unmet_rate":   f"{float(row['unmet_demand_rate'] or 0):.1%}",
         "ratio":        f"{float(row['supply_demand_ratio'] or 0):.2f}",
-        "road_segs":    int(row['road_segment_count'] or 0),
+        "road_segs":    (int(row['road_segment_count']) if pd.notna(row['road_segment_count']) else 0),
         "fill_color":   color,
     })
 
@@ -308,7 +424,7 @@ with map_col:
                 "borough": row['borough'],
                 "revenue_loss": f"${loss:,.0f}",
                 "unmet_rate": f"{float(row['unmet_demand_rate'] or 0):.1%}",
-                "road_segs": int(row['road_segment_count'] or 0),
+                "road_segs": (int(row['road_segment_count']) if pd.notna(row['road_segment_count']) else 0),
             })
 
         active_layer = pdk.Layer(
@@ -339,7 +455,7 @@ with insight_col:
     st.markdown('<div class="section-title">Key Findings</div>', unsafe_allow_html=True)
     st.markdown(f'<div class="finding-item high"><div class="finding-title">Fleet Misallocation</div><div class="finding-desc">{len(oversupplied)} zones oversupplied while {len(undersupplied)} zones lose ${total_loss/1e6:.1f}M/yr. Not a shortage — taxis are in the wrong place.</div><span class="finding-badge high">Critical</span></div>', unsafe_allow_html=True)
     st.markdown(f'<div class="finding-item high"><div class="finding-title">JFK Airport Dominance</div><div class="finding-desc">JFK alone accounts for ${undersupplied.iloc[0]["estimated_revenue_loss_usd"]/1e6:.1f}M — {undersupplied.iloc[0]["estimated_revenue_loss_usd"]/total_loss*100:.0f}% of all revenue loss. Unmet rate: {undersupplied.iloc[0]["unmet_demand_rate"]:.0%}.</div><span class="finding-badge high">High Priority</span></div>', unsafe_allow_html=True)
-    st.markdown('<div class="finding-item med"><div class="finding-title">Penn Station Catchment</div><div class="finding-desc">Garment District (within 800m of Penn Station) has $11.4M undersupply. Commuter exit zone.</div><span class="finding-badge med">Medium</span></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="finding-item med"><div class="finding-title">Penn Station Catchment</div><div class="finding-desc">Garment District (within 800m of Penn Station) has ${garment_loss/1e6:.1f}M undersupply. Commuter exit zone.</div><span class="finding-badge med">Medium</span></div>', unsafe_allow_html=True)
     st.markdown(
         '<div class="finding-item med">'
         '<div class="finding-title">Marble Hill — Boundary Mismatch Detected</div>'
@@ -392,6 +508,7 @@ display.columns = ['Zone','Borough','Status','Demand (trips)','Supply (trips)','
 display['Unmet Rate'] = display['Unmet Rate'].apply(lambda x: f"{x:.1%}")
 display['S/D Ratio'] = display['S/D Ratio'].apply(lambda x: f"{x:.2f}")
 display['Revenue Loss (USD)'] = display['Revenue Loss (USD)'].apply(lambda x: f"${x:,.0f}")
+display['Road Segments'] = display['Road Segments'].apply(lambda x: f"{int(x)}" if pd.notna(x) else "—")
 st.dataframe(display, width="stretch", hide_index=True, height=300)
 
 # Transit Hub Analysis
@@ -496,64 +613,67 @@ with tp2:
 # Road Finding Analysis — full section
 st.markdown('<div class="section-title" style="margin-top:16px;">🛣️ OSM Road Density — Is Access the Bottleneck?</div>', unsafe_allow_html=True)
 
-road_stats = df.groupby('zone_status')['road_segment_count'].mean().round(1)
+if df['road_segment_count'].notna().any():
+    road_stats = df.groupby('zone_status')['road_segment_count'].mean().round(1)
 
-rc1, rc2 = st.columns([1, 1])
+    rc1, rc2 = st.columns([1, 1])
 
-with rc1:
-    st.markdown(
-        '<div style="background:#1a1f2e; border-left:4px solid #ef4444; padding:16px 18px; '
-        'border-radius:6px; margin-bottom:12px;">'
-        '<div style="font-size:15px; color:#f1f5f9; font-weight:500; margin-bottom:6px;">'
-        'Road access is not the constraint.'
-        '</div>'
-        '<div style="font-size:13px; color:#94a3b8; line-height:1.6;">'
-        f'Undersupplied zones average <b style="color:#f1f5f9;">{road_stats.get("UNDERSUPPLIED", 0):.1f} road segments</b> — '
-        f'<i>more</i> than oversupplied zones at <b style="color:#f1f5f9;">{road_stats.get("OVERSUPPLIED", 0):.1f}</b>. '
-        'If infrastructure were the bottleneck, undersupplied zones would show fewer roads, not more. '
-        'This rules out physical accessibility and strengthens the case for fleet misallocation: '
-        'taxis are avoiding zones that are demonstrably easy to reach.'
-        '</div>'
-        '</div>',
-        unsafe_allow_html=True
-    )
-    st.markdown(
-        '<div class="finding-item high">'
-        '<div class="finding-title">LaGuardia — the exception that proves the rule</div>'
-        '<div class="finding-desc">Only 9 road segments — the most road-constrained zone in the dataset — '
-        'yet still undersupplied, losing $15.0M/yr (65.7% unmet). Even the zone with the weakest '
-        'physical case for more taxis is being underserved. Dispatch and positioning, not roads, '
-        'are the root cause.</div>'
-        '<span class="finding-badge high">Root Cause: Dispatch</span>'
-        '</div>',
-        unsafe_allow_html=True
-    )
+    with rc1:
+        st.markdown(
+            '<div style="background:#1a1f2e; border-left:4px solid #ef4444; padding:16px 18px; '
+            'border-radius:6px; margin-bottom:12px;">'
+            '<div style="font-size:15px; color:#f1f5f9; font-weight:500; margin-bottom:6px;">'
+            'Road access is not the constraint.'
+            '</div>'
+            '<div style="font-size:13px; color:#94a3b8; line-height:1.6;">'
+            f'Undersupplied zones average <b style="color:#f1f5f9;">{road_stats.get("UNDERSUPPLIED", 0):.1f} road segments</b> — '
+            f'<i>more</i> than oversupplied zones at <b style="color:#f1f5f9;">{road_stats.get("OVERSUPPLIED", 0):.1f}</b>. '
+            'If infrastructure were the bottleneck, undersupplied zones would show fewer roads, not more. '
+            'This rules out physical accessibility and strengthens the case for fleet misallocation: '
+            'taxis are avoiding zones that are demonstrably easy to reach.'
+            '</div>'
+            '</div>',
+            unsafe_allow_html=True
+        )
+        st.markdown(
+            '<div class="finding-item high">'
+            '<div class="finding-title">LaGuardia — the exception that proves the rule</div>'
+            '<div class="finding-desc">Only 9 road segments — the most road-constrained zone in the dataset — '
+            f'yet still undersupplied, losing ${lga_loss/1e6:.1f}M/yr ({lga_unmet:.1%} unmet). Even the zone with the weakest '
+            'physical case for more taxis is being underserved. Dispatch and positioning, not roads, '
+            'are the root cause.</div>'
+            '<span class="finding-badge high">Root Cause: Dispatch</span>'
+            '</div>',
+            unsafe_allow_html=True
+        )
 
-with rc2:
-    import plotly.express as px
-    color_map = {"UNDERSUPPLIED": "#ef4444", "BALANCED": "#eab308", "OVERSUPPLIED": "#1e78dc"}
-    order = ["OVERSUPPLIED", "BALANCED", "UNDERSUPPLIED"]
+    with rc2:
+        import plotly.express as px
+        color_map = {"UNDERSUPPLIED": "#ef4444", "BALANCED": "#eab308", "OVERSUPPLIED": "#1e78dc"}
+        order = ["OVERSUPPLIED", "BALANCED", "UNDERSUPPLIED"]
 
-    fig = px.box(
-        df, x='zone_status', y='road_segment_count', color='zone_status',
-        color_discrete_map=color_map, category_orders={'zone_status': order},
-        points='all', hover_data=['zone_name'],
-        labels={'zone_status': '', 'road_segment_count': 'Road Segments'},
-    )
-    fig.update_traces(
-        marker=dict(size=5, opacity=0.6),
-        line=dict(width=1.5),
-    )
-    fig.update_layout(
-        plot_bgcolor='#0f1117', paper_bgcolor='#0f1117',
-        font=dict(color='#94a3b8', size=11),
-        margin=dict(l=10, r=10, t=10, b=10), height=380,
-        showlegend=False,
-        xaxis=dict(gridcolor='#1e2433', zerolinecolor='#1e2433'),
-        yaxis=dict(gridcolor='#1e2433', zerolinecolor='#1e2433'),
-    )
-    st.plotly_chart(fig, width="stretch")
-    st.caption("Road segment distribution by zone status. Undersupplied zones (red) are NOT lower — median sits above oversupplied (blue).")
+        fig = px.box(
+            df, x='zone_status', y='road_segment_count', color='zone_status',
+            color_discrete_map=color_map, category_orders={'zone_status': order},
+            points='all', hover_data=['zone_name'],
+            labels={'zone_status': '', 'road_segment_count': 'Road Segments'},
+        )
+        fig.update_traces(
+            marker=dict(size=5, opacity=0.6),
+            line=dict(width=1.5),
+        )
+        fig.update_layout(
+            plot_bgcolor='#0f1117', paper_bgcolor='#0f1117',
+            font=dict(color='#94a3b8', size=11),
+            margin=dict(l=10, r=10, t=10, b=10), height=380,
+            showlegend=False,
+            xaxis=dict(gridcolor='#1e2433', zerolinecolor='#1e2433'),
+            yaxis=dict(gridcolor='#1e2433', zerolinecolor='#1e2433'),
+        )
+        st.plotly_chart(fig, width="stretch")
+        st.caption("Road segment distribution by zone status. Undersupplied zones (red) are NOT lower — median sits above oversupplied (blue).")
+else:
+    st.info("Road density needs the OSM street network in PostGIS (D-057), which local mode does not load. Run with `SUPABASE_DB_URL` set to see this section.")
 
 # Footer
 # Pipeline Architecture — DE positioning section
@@ -627,7 +747,7 @@ with s4:
         f'<div style="{STACK_CARD_STYLE}">'
         '<div style="font-size:10px; color:#60a5fa; text-transform:uppercase; letter-spacing:0.05em; margin-bottom:6px;">4 · Modeling</div>'
         '<div style="font-size:14px; color:#f1f5f9; font-weight:500; margin-bottom:4px;">dbt on BigQuery</div>'
-        '<div style="font-size:11px; color:#94a3b8; line-height:1.5;">4 marts · 10 tests · rate-of-totals guardrails</div>'
+        '<div style="font-size:11px; color:#94a3b8; line-height:1.5;">5 marts · 26 tests · rate-of-totals guardrails</div>'
         '</div>',
         unsafe_allow_html=True
     )

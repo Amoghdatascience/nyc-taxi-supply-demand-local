@@ -28,8 +28,8 @@ totals as (
         sum(greatest(0, demand_trips - supply_trips))         as unmet_trips,
 
         -- Typical cell, for context. Median is robust to sparse outliers;
-        -- APPROX_QUANTILES ignores the NULL ratios of demand=0 buckets.
-        approx_quantiles(bucket_supply_demand_ratio, 2)[offset(1)]
+        -- Both backends ignore the NULL ratios of demand=0 buckets.
+        {{ median_value('bucket_supply_demand_ratio') }}
                                                               as median_supply_demand_ratio,
 
         countif(demand_trips > 0 and supply_trips < demand_trips)

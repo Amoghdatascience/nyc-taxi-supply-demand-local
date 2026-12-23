@@ -689,3 +689,18 @@ regardless of physical access. Dispatch/positioning is the root cause.
 
 **Known limit:** `day_of_week`/`hour_of_day` come from the pickup timestamp (Flow 4), so hourly supply is dated by when the trip started, not when the taxi became free. Monthly supply uses the dropoff timestamp.
 
+---
+
+## D-062 | Local Mode: DuckDB Twin of the Pipeline, No Google Cloud
+**Date:** 2026-12-22
+**Status:** PROPOSED
+**Context:** Running anything past the dashboard needs the author's GCP project (BigQuery, GCS, Dataproc) and Supabase. A contributor or reviewer cannot rebuild the marts or test a model change, and GCS raw expires after 90 days (D-060).
+
+**Decision:** Add a local path beside the production one; production is unchanged.
+1. `scripts/local/download_tlc.py` pulls the same 12 Parquet files from TLC CloudFront.
+2. `scripts/local/build_local_warehouse.py` is a DuckDB port of `spark/flow4_h3_enrichment.py`: per-month read + cast (D-045/D-045a), the D-040 filters predicate for predicate, the LocationID → H3 join from the committed seed (as flow_04 does, D-059), and day_of_week/hour_of_day from the pickup timestamp. It writes `geoops_raw.yellow_trips_h3_enriched` to `local_data/nyc_taxi.duckdb`.
+3. dbt runs the same models on DuckDB via `local/profiles.yml` (`--target local`). The source's `database` resolves to the DuckDB file only when `target.type == 'duckdb'`. `median_value` and `month_start` are dispatch macros; their default branch is the original BigQuery SQL. `safe_divide` and `countif` are DuckDB macros stored in the warehouse file.
+4. `streamlit/app.py` reads the DuckDB marts when `SUPABASE_DB_URL` is unset. Polygons come from `h3-py`; the transit-hub table uses a centroid-within-800 m haversine twin of the PostGIS buffer. The OSM road-density section is hidden locally (it needs PostGIS). Hard-coded 2023 dollar figures in the dashboard now come from the data.
+
+**Verified:** 2026-12-22. Raw 38,310,226 → filtered 34,956,609 → **34,955,847** enriched, matching the production table exactly. `dbt build` 37/37. With `revenue_fare_source: flat`: $81.6M total, 13 / 159 / 13 zones, JFK $26.3M (79.1%), LGA $15.0M, Garment District $11.4M, Queens $44.0M, Manhattan $37.6M, all equal to the published figures. Default per-cell pricing gives $161.1M (JFK $88.4M at a $62.15 average fare).
+

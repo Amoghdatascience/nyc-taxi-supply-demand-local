@@ -1,0 +1,12 @@
+# dbt profile for local mode (DuckDB, no Google Cloud). Used only when dbt is
+# pointed here: dbt build --profiles-dir ../../local --target local
+# Your normal ~/.dbt/profiles.yml (BigQuery) is not touched.
+nyc_taxi_supply_demand:
+  target: local
+  outputs:
+    local:
+      type: duckdb
+      # Relative to dbt/nyc_taxi_supply_demand, where dbt runs.
+      path: "{{ env_var('NYC_LOCAL_DUCKDB', '../../local_data/nyc_taxi.duckdb') }}"
+      schema: geoops_dbt_dev
+      threads: 4

@@ -2,10 +2,44 @@
 
 **Where does NYC's taxi fleet sit idle while riders go unserved — and what does that cost?**
 
+> **About this repository.** This is an extended version of
+> [mahardisetyoso/nyc_taxi_supply_demand_analysis](https://github.com/mahardisetyoso/nyc_taxi_supply_demand_analysis)
+> by Mahardi Setyoso (MIT licensed; original history and credits kept). It adds:
+>
+> - **Local mode:** the whole pipeline runs on a laptop from the public TLC files, with no Google Cloud or Supabase account ([details](#run-it-without-google-cloud-local-mode), D-062).
+> - **Time-of-day heatmap and monthly seasonality:** business question 3 is answered on the dashboard (D-061).
+> - **Corrected temporal rates:** `mart_temporal_patterns` divides totals instead of averaging ratios (D-055 applied, D-061).
+> - **Per-zone fare pricing:** revenue loss uses each zone's own average fare, and the flat $18.50 method stays available as an option (D-061).
+
+## Final Result (local mode, real 2023 data)
+
+Built locally from all 12 months of 2023 TLC Yellow Taxi data: 34,955,847 enriched trips, the same count as the original BigQuery table.
+
+![Dashboard overview: KPIs, zone map and key findings](asset/local_dashboard_overview.jpg)
+
+![Time of day and seasonality: weekday × hour heatmap of unmet demand and monthly chart](asset/local_dashboard_temporal.jpg)
+
+| | Original method (flat $18.50 fare) | Per-zone fare (this repo's default) |
+|---|---|---|
+| Estimated revenue loss | $81.6M | **$161.1M** |
+| JFK Airport | $26.3M | **$88.4M** (average fare $62.15, 79.1% unmet) |
+| LaGuardia Airport | $15.0M | **$34.5M** (average fare $42.43) |
+| Queens / Manhattan | $44.0M / $37.6M | **$128.8M / $32.3M** |
+| Zones: undersupplied / oversupplied | 13 / 159 | 13 / 159 |
+
+- **When:** the gap is widest late at night (Monday 01:00: 46.1% of pickups unmet) and narrowest at midday (Thursday 13:00: 9.3%).
+- **Seasonality is weak:** the monthly unmet rate stays between 13.2% and 14.6%, highest in July–August. May is the busiest month (3.22M pickups).
+
+The original figures below (TL;DR, Key Findings) were computed with the flat fare. Reproduce them with `dbt build --vars '{revenue_fare_source: flat}'`.
+
+---
+
+## Original Project
+
 An end-to-end geospatial data pipeline that quantifies the supply–demand mismatch across New York City at H3 hexagon resolution, using a full year of TLC Yellow Taxi trip records.
 
 ![Dashboard overview](asset/dashboard_kpi.jpg)
-**[🚀 Live Dashboard →](https://nyctaxisupplydemandanalysis.streamlit.app)**
+**[🚀 Live Dashboard →](https://nyctaxisupplydemandanalysis.streamlit.app)** (the original author's deployment)
 ---
 
 ## TL;DR
@@ -90,7 +124,7 @@ https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-{01..12}.pa
 
 **Revenue pricing.** Revenue loss = estimated unmet trips × the cell's own 2023 average `fare_amount` (total fare ÷ total pickups), falling back to a flat $18.50 where a cell has no fare data. Airport cells average far above the city mean, so a single flat fare understated them. The original flat-fare method is kept behind a dbt var: `dbt build --vars '{revenue_fare_source: flat}'`.
 
-> The headline figures in this README ($81.6M, JFK $26.3M, …) were computed with the flat $18.50 fare. Rebuild with the default `cell_avg` pricing and re-export `revenue_loss_by_zone` to refresh them.
+> The headline figures in the original sections of this README ($81.6M, JFK $26.3M, …) were computed with the flat $18.50 fare. With the default `cell_avg` pricing, the same data gives $161.1M (see [Final Result](#final-result-local-mode-real-2023-data)).
 
 **Temporal patterns.** `mart_temporal_patterns` (weekday × hour) and `mart_monthly_patterns` (month) follow the same rule as D-055: totals first, divide once. Their unmet demand rate sums each cell's shortfall, `max(0, pickups − dropoffs)`, before dividing by total pickups, so oversupply in one zone never cancels undersupply in another. Months date demand by pickup and supply by dropoff.
 
@@ -164,6 +198,30 @@ cd ../.. && python scripts/export_patterns_to_supabase.py
 streamlit run streamlit/app.py
 ```
 
+### Run it without Google Cloud (local mode)
+
+Everything above needs the author's GCP project and Supabase database. Local mode rebuilds
+the same warehouse on your laptop from the public TLC files: no cloud account, no credentials.
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -r streamlit/requirements.txt -r scripts/local/requirements.txt
+bash scripts/local/run_local.sh        # download -> enrich -> dbt build -> dashboard
+```
+
+| Step | Production | Local mode |
+|---|---|---|
+| Ingest | Kestra flow_01 → GCS | `scripts/local/download_tlc.py` (~606 MB, same CloudFront files) |
+| Enrich | Spark on Dataproc (flow_04) | `scripts/local/build_local_warehouse.py`: same casts, D-040 filters, H3 lookup |
+| Warehouse | BigQuery + dbt | DuckDB + dbt (`--target local`, profile in `local/profiles.yml`) |
+| Serving DB | Supabase / PostGIS | the DuckDB file; the dashboard picks it when `SUPABASE_DB_URL` is unset |
+
+Local mode reproduces production exactly: **34,955,847 enriched trips**, and with
+`--vars '{revenue_fare_source: flat}'` the published **$81.6M**, 13 undersupplied / 159
+oversupplied zones, JFK $26.3M at 79.1% unmet. Not available locally: the OSM road-density
+section (needs PostGIS). The transit-hub table uses a centroid-distance twin of the
+PostGIS 800 m buffer. The whole build takes about a minute after the download. See D-062.
+
 ---
 
 ## Decisions Log
@@ -177,3 +235,5 @@ Component-by-component data flow, operations, and known gaps are in [`ARCHITECTU
 ## About
 
 Built by **Mahardi Setyoso** — 8 years in geospatial product operations, transitioning into geospatial data engineering. This project is original problem framing, not a course exercise: the supply–demand gap question, the H3 methodology, and the operations-oriented insight are the point.
+
+The extensions in this repository (local mode, temporal heatmap and seasonality, per-zone fare pricing; D-061, D-062) are by **Amogh Naik**.

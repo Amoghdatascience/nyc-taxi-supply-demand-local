@@ -46,3 +46,10 @@ Thumbs.db
 *.parquet
 logs/
 
+
+# Local mode (scripts/local/): downloaded TLC Parquet + DuckDB warehouse
+local_data/
+*.duckdb
+*.duckdb.wal
+*.parquet.part
+local/.user.yml

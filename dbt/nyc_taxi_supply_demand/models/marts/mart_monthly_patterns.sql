@@ -36,7 +36,7 @@ totals as (
 select
     year,
     month,
-    date(year, month, 1)                                      as month_start,
+    {{ month_start('year', 'month') }}                         as month_start,
     total_demand_trips,
     total_supply_trips,
     unmet_trips,

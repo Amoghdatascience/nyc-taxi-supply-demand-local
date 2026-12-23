@@ -2,7 +2,8 @@ version: 2
 
 sources:
   - name: geoops_raw
-    database: hardy-geo-portofolio
+    # BigQuery project in production; the local DuckDB file in local mode.
+    database: "{{ target.database if target.type == 'duckdb' else 'hardy-geo-portofolio' }}"
     schema: geoops_raw
     tables:
       - name: yellow_trips_h3_enriched
